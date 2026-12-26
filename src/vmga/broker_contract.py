@@ -138,7 +138,7 @@ def _validate_email_address(field_name: str, value: Any) -> None:
         raise ValueError(f"{field_name} must contain local and domain parts")
     try:
         local_part.encode("ascii")
-        ascii_domain = domain.encode("idna").decode("ascii")
+        ascii_domain = domain.encode("idna").decode("ascii").lower()
     except UnicodeError as exc:
         raise ValueError(f"{field_name} must use ASCII email syntax") from exc
     if ascii_domain != domain.lower() or any(label.startswith("xn--") for label in ascii_domain.split(".")):
@@ -181,6 +181,14 @@ def _validate_single_line(field_name: str, value: Any, *, allow_list: bool = Fal
             _validate_single_line(field_name, item)
         return
     raise ValueError(f"{field_name} must be a scalar or list of scalars")
+
+
+def _validate_string_list(field_name: str, value: Any) -> None:
+    """IDs are sorted and hashed together, so mixed types would fail later."""
+    if value is None:
+        return
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ValueError(f"{field_name} must be a list of strings")
 
 
 def _validate_text_field(field_name: str, value: Any) -> None:
@@ -257,6 +265,7 @@ def _validate_payload_values(payload: Mapping[str, Any]) -> None:
             _validate_single_line(field_name, payload[field_name])
     for field_name in SINGLE_LINE_LIST_FIELDS:
         if field_name in payload:
+            _validate_string_list(field_name, payload[field_name])
             if field_name in EMAIL_LIST_FIELDS:
                 _validate_email_field(field_name, payload[field_name], allow_list=True)
                 continue

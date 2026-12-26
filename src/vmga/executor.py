@@ -13,11 +13,9 @@ class VMGAExecutor:
         self.backend = backend
 
     def execute_approved(self, proposal_id: str, proposal_hash: str, approval_token: str) -> Dict[str, Any]:
-        approval = self.adapter.approvals.get(proposal_id)
-        action = approval.action if approval else "unknown"
-
         def handler(_request: Any) -> Dict[str, Any]:
-            payload = approval.to_execution_payload() if approval else {"proposal_id": proposal_id, "proposal_hash": proposal_hash}
-            return self.backend.execute(action, payload)
+            # Runs under the adapter lock, so this is the record just consumed.
+            approval = self.adapter.approvals[proposal_id]
+            return self.backend.execute(approval.action, approval.to_execution_payload())
 
         return self.adapter.execute_approved(proposal_id, proposal_hash, approval_token, handler)

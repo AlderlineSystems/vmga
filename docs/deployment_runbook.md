@@ -46,7 +46,7 @@ vmga-broker \
   --canary-registry /path/outside/agent/canaries.yaml \
   --agent-root /path/to/agent/workspace \
   --ledger-rotate-bytes 10485760 \
-  --ledger-backups 5
+  --ledger-backups 500
 ```
 
 The broker CLI refuses unauthenticated startup by default. Use
@@ -66,12 +66,20 @@ curl -fsS http://127.0.0.1:8765/health
 curl -fsS http://127.0.0.1:8765/v1/posture
 vmga-operator --json posture --local \
   --agent-root /path/to/agent/workspace
-vmga-operator --state-db /path/outside/agent/state.sqlite3 list
+vmga-operator --state-db /path/outside/agent/state.sqlite3 list \
+  --policy /path/outside/agent/policy.yaml
 vmga-verify-evidence /path/outside/agent/evidence.jsonl \
   --state-db /path/outside/agent/state.sqlite3 \
   --hmac-key "$VMGA_EVIDENCE_HMAC_KEY_ID=$VMGA_EVIDENCE_HMAC_KEY" \
   --json
 ```
+
+Policy files are checked when the broker starts, and it refuses to start on a
+value it cannot apply. `approval_workflow.expiration` is a whole number of
+seconds, or a number followed by `m` or `h`, from one second to one year.
+`content_analysis.enabled` and `domain_policy.log_external_senders` are accepted
+but have no effect: content risk is always evaluated, and external senders are not
+logged separately.
 
 `/v1/posture` is a runtime self-check, not a formal sandbox proof. It reports
 whether VMGA can locally see hard-enforcement preconditions such as broker auth,
@@ -126,6 +134,10 @@ checkpoint is stored outside the agent-writable workspace. Without that anchor,
 JSONL evidence remains advisory and `vmga-verify-evidence` reports
 `cannot_verify`, never success.
 
+`vmga-operator list` and `show` read the database directly and include proposals
+the broker no longer accepts. With the broker's `--policy` they mark each one
+`expired` true or false; without it `expired` is unknown.
+
 If `/health` reports lockdown, inspect evidence first, then reset only through
 an operator-controlled maintenance path. `reset_lockdown` is an in-process
 maintenance API, not a public broker route; do not expose it to agents or remote
@@ -145,13 +157,26 @@ database cannot both consume the same approval. If the broker or backend fails
 after consumption but before the mailbox side effect completes, replay is denied
 on restart. That can lose a draft/send attempt, but it fails safer than
 replaying a mailbox side effect. Operators should inspect evidence and submit a
-new proposal when a consumed execution fails.
+new proposal when a consumed execution fails. If the ledger shows
+`vmga_state_saved` with operation `approval_consumed` for a proposal and no
+`vmga_action_executed` after it, the outcome is unknown: check the mailbox
+before submitting that work again.
+
+Run one broker process per state database and ledger; several writers are not
+supported. SQLite stops two brokers from using the same approval, but that is
+the only such guarantee. Each process keeps its own denial counts, so a second
+broker can save old counts back after a lockdown reset and the next denial then
+locks down again. Two writers also corrupt an HMAC evidence chain. If a second
+broker was running during a reset, stop it, reset again and restart. Never run
+brokers of different versions against the same database: an older version drops
+fields it does not know when it saves.
 
 The built-in broker still uses an in-process adapter lock for proposal,
 approval, execution, and lockdown-reset mutations inside one process. For
 hard-enforcement claims, multi-process deployments must use the SQLite state
 store or another state backend with equivalent transactional consume before
-execution semantics.
+execution semantics. That covers approval consumption only and does not make
+several brokers on one database a supported setup.
 
 Each broker proposal receives a `correlation_id`. Supplying one in the request
 preserves the caller's ID; otherwise the broker generates one. Proposal, state,
@@ -162,6 +187,32 @@ The JSONL ledger supports size-based rotation through `--ledger-rotate-bytes`
 and `--ledger-backups`. Operators can also use OS log rotation if compression or
 central collection is required. Rotate before local disk pressure becomes a
 mailbox availability risk.
+
+Rotation deletes nothing until the first event of the new file is on disk, so
+one file more than `--ledger-backups` can exist for a moment. That first event
+is written to `<ledger>.new` and renamed into place in one step. If a rename or
+delete fails, stored segments stay in place and a later append finishes the job. One missing number among the rotated files is normal until
+then. The oldest segment is renamed to `<ledger>.expired` first, and that is the
+only ledger file VMGA ever deletes.
+
+Keep your own copies and archives in a different folder. Beside the ledger, the
+names `<ledger>.1` up to `<ledger>.<--ledger-backups>`, `<ledger>.expired` and
+`<ledger>.new` belong to VMGA. A dated file such as `<ledger>.20261225` is neither read nor
+deleted, and `vmga-verify-evidence` warns about it. If a numbered file may not
+belong to the rotation, for example after lowering `--ledger-backups`, VMGA
+keeps every file, pauses rotation, says so in the broker log and goes on
+recording in the current file. To resume, stop the broker and either restore the
+higher count or move the files that are not VMGA's to another folder. Moving real
+segments away breaks an HMAC chain.
+
+With evidence HMAC mode enabled, set `--ledger-backups` high enough that no
+segment is ever pruned. To archive evidence, copy segments and leave the
+originals in place: there is no supported way yet to start a new chain on an
+existing state database. Once the oldest segment is pruned or moved, the chain
+no longer starts at its recorded genesis and verification reports
+`verified_tampered` with `genesis_mismatch` from then on. An edited record is
+still reported as `mac_mismatch`, but a removed segment or a cut-off end can no
+longer be told apart from normal pruning.
 
 When evidence HMAC mode is enabled, VMGA verifies the ordered retained segment
 set from the oldest rotated backup through the active file. It checks per-record
@@ -174,6 +225,102 @@ Tier 1 does not protect against a compromised broker/operator context that can
 both rewrite evidence and read the evidence HMAC key, or forge the checkpoint in
 state. Keep the key, state DB, and ledger outside the agent authority domain and
 record that placement in deployment evidence.
+
+### Repairing An Unfinished Evidence Write
+
+A crash or a full disk can cut off the last line of the ledger. The complete
+records before it stay readable, and `vmga-verify-evidence` reports the file as
+invalid until the line is dealt with. VMGA never appends after such a line.
+
+With evidence HMAC enabled, the broker checks the complete records against the
+checkpoint when it starts. If they are intact it moves the cut-off bytes to
+`<file>.unfinished-<id>`, says so in its log and continues. In every other case
+it refuses to start and changes nothing: the records do not match, older
+segments were pruned, or HMAC is off, so there is nothing to compare with. Then:
+
+1. Keep the broker stopped and copy the whole ledger folder and the state
+   database somewhere else.
+2. Run `vmga-verify-evidence` with `--state-db` and look at the error and the
+   integrity result. Anything other than `verified_intact` for the records
+   themselves, apart from a `genesis_mismatch` you can explain by earlier
+   pruning, needs an investigation first. Without HMAC, compare the last
+   complete records with the state database and the mailbox.
+3. When you accept the complete records, move the cut-off bytes aside for each
+   file named in the error:
+
+   ```bash
+   python -c 'import sys; from vmga.evidence_integrity import set_aside_unfinished_line; print(set_aside_unfinished_line(sys.argv[1]))' \
+     /path/outside/agent/evidence.jsonl
+   ```
+
+4. Verify again, keep the `.unfinished-` file with the evidence, and start the
+   broker. The event that was cut off was never confirmed, so check the mailbox
+   before repeating the work it belonged to.
+
+If a write fails and cannot be undone while the broker is running, it records
+nothing more until it is restarted.
+
+## Upgrading From v0.3.0 Or Earlier
+
+1. **Check the policy file with the new version.** This touches no state:
+
+   ```bash
+   python -c 'import sys; from vmga.vmga_adapter import load_vmga_policy; load_vmga_policy(sys.argv[1]); print("policy OK")' \
+     /path/outside/agent/policy.yaml
+   ```
+
+   Fix blank files or files that are not a mapping, quoted or blank booleans,
+   wrong list types and invalid durations. Then review the action lists,
+   per-action approval flags, label allowlist and risk threshold, which are now
+   enforced. An external Reply-To counts as an external recipient, and
+   `recipient_count` includes Cc and Bcc. The three packaged profiles load
+   unchanged. Set the Hermes broker URL and token in the host environment, not
+   in tool arguments. Callers must send recipients and IDs as lists of strings.
+2. **Stop every broker and other writer.**
+3. **Back up before running any new command.** Even `vmga-operator list` adds a
+   table to an older database. SQLite's own backup includes work still in the
+   write-ahead log; the evidence checkpoint is stored in the same database:
+
+   ```bash
+   sqlite3 /path/outside/agent/state.sqlite3 ".backup '/path/to/backup/state.sqlite3'"
+   cp -p /path/outside/agent/evidence.jsonl* /path/to/backup/
+   ```
+
+   Keep access to the original evidence HMAC keys and approval public keys.
+   If the ledger folder already holds your own `<ledger>.expired` or
+   `<ledger>.new`, move it elsewhere first. VMGA now overwrites or deletes both
+   names.
+4. **Inspect a second copy, not the backup.** Run `vmga-verify-evidence` on it
+   and record the result, then list the stored work. Without `--policy`, expiry
+   is unknown:
+
+   ```bash
+   vmga-operator --state-db /path/to/copy/state.sqlite3 list \
+     --policy /path/outside/agent/policy.yaml
+   ```
+
+   An older version could leave a cut-off line behind. The new broker then
+   refuses to start, or repairs it as described above.
+   Investigate gaps that already exist separately: raising the backup count
+   does not restore lost history, and evidence written without HMAC stays
+   unverified.
+5. **Check the mailbox before resubmitting anything** that was consumed or whose
+   outcome is unclear, including old records with no consumption event. An
+   unused approval does not prove that the work is still outstanding.
+6. **Start one broker** per database and ledger, never two versions together.
+   With evidence HMAC enabled, set `--ledger-backups` explicitly, because the
+   default is 5. Watch free space and the number of segments, and raise the
+   limit before anything is pruned: no finite number lasts forever. Verify the
+   evidence again.
+7. **Replace unused approvals.** Approvals from older versions are refused with
+   `vmga_approval_binding_mismatch`. For work still wanted and confirmed not
+   done, submit a new proposal and approve that. Proposals still pending and
+   unexpired can be approved under the current rules. Denial counts now survive
+   a restart.
+
+To roll back, stop every writer and check unfinished work first. An older
+version drops the new approval fields when it saves. Do not restore an old
+database over newer work, and never replay work that was already consumed.
 
 ## Real-Account Smoke Test
 

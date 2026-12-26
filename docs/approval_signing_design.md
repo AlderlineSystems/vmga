@@ -143,7 +143,9 @@ policy file, evidence file, repository, or any agent-readable path.
 Multiple approvers are supported by `approver_id`. Key rotation is supported by
 `key_id`. New approvals must use an active key. Historical records may verify
 under retained historical public keys. Unknown `key_id`, removed key material,
-or an approver/key mismatch denies verification.
+or an approver/key mismatch denies verification. Setting a key's status to
+`revoked` or `removed` also stops approvals it already signed from executing;
+any other inactive status, such as `retired`, only stops new approvals.
 
 Hardware-backed signing, such as YubiKey/PIV or SSH security-key signing, is
 compatible with the boundary but not required by VMGA's current implementation.

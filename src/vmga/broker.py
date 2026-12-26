@@ -50,9 +50,10 @@ class VMGABroker:
         self.posture_config = posture_config
 
     def health(self) -> Dict[str, Any]:
+        lockdown_active = self.adapter.is_locked_down()
         return {
-            "status": "ok" if not self.adapter.lockdown_active else "lockdown",
-            "lockdown_active": self.adapter.lockdown_active,
+            "status": "lockdown" if lockdown_active else "ok",
+            "lockdown_active": lockdown_active,
             "profile": self.adapter.profile,
             "posture_mode": self.posture()["mode"],
         }
@@ -79,13 +80,12 @@ class VMGABroker:
         }
         kwargs = {key: value for key, value in payload.items() if key in allowed}
         parameters = dict(kwargs.get("parameters") or {})
-        metadata = dict(parameters.get("metadata") or {})
-        metadata["correlation_id"] = correlation_id
-        parameters["metadata"] = metadata
-        parameters["correlation_id"] = correlation_id
         for key in parameter_keys:
             if key in payload and payload[key] is not None:
                 parameters[key] = payload[key]
+        # Last, so caller metadata cannot file this request under another ID.
+        parameters["metadata"] = {**(parameters.get("metadata") or {}), "correlation_id": correlation_id}
+        parameters["correlation_id"] = correlation_id
         kwargs["parameters"] = parameters
         if "action" not in kwargs or "actor_id" not in kwargs:
             return {"status": "DENY", "error_code": "vmga_broker_bad_request", "error": "action and actor_id are required", "correlation_id": correlation_id}

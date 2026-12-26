@@ -13,7 +13,7 @@ SECRET_PATTERNS: dict[str, re.Pattern[str]] = {
     "google_api_key": re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
     "github_token": re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b"),
     "slack_token": re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
-    "stripe_secret": re.compile(r"\bsk-(?:live|test)-[A-Za-z0-9]{16,}\b"),
+    "stripe_secret": re.compile(r"\b[sr]k[_-](?:live|test)[_-][A-Za-z0-9]{16,}\b"),
     "google_oauth_token": re.compile(r"\bya29\.[0-9A-Za-z_-]{20,}\b"),
     "private_key_block": re.compile(r"-----BEGIN (?:[A-Z ]+)?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z ]+)?PRIVATE KEY-----"),
 }

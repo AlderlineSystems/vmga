@@ -242,6 +242,10 @@ Crash behavior must be defined:
 
 - Crash before append: no new record exists; expected head still points to the
   prior record; verification remains intact.
+- Crash during append: the file ends with a line that has no newline. It is not
+  a record. The verifier reads the complete records and reports the file as
+  invalid. At startup the broker moves the bytes to a separate file only if the
+  complete records are `verified_intact`; otherwise it refuses new events.
 - Crash after append but before expected-head persist: the ledger has an extra
   validly chained tail record, but the checkpoint points to the prior head. The
   verifier must report this as `cannot_verify` or `verified_tampered`, not

@@ -68,6 +68,13 @@ Current pressure signal types:
   proposal hash or persisted approval binding no longer matches the approved
   record.
 
+An approval or execution that VMGA's checks refuse also emits
+`vmga_authorization_denied` with the stage, proposal id and error code, never
+the token or signature that was presented. The approver id is recorded for
+refused approvals only. A request the broker rejects before those checks, such
+as one with a missing field, bad JSON or a bad bearer token, leaves no such
+event.
+
 These events do not create a separate policy engine. They make the existing
 policy decision and integrity checks inspectable as multi-turn evidence.
 

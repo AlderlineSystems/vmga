@@ -22,6 +22,8 @@ from .evidence_integrity import (
     EvidenceCheckpoint,
     EvidenceHMACConfig,
     load_segmented_events,
+    split_numbered_files,
+    unfinished_segments,
     verify_integrity,
 )
 from .executor import VMGAExecutor
@@ -29,7 +31,15 @@ from .ledger import JSONLVMGALedger, LedgerVestaAdapter
 from .posture import PostureConfig, assess_posture, print_posture_summary
 from .redaction import redact_json
 from .sqlite_state import SQLiteStateStore
-from .vmga_adapter import ApprovalRecord, VMGAGmailAdapter, VMGAProposal, load_vmga_policy
+from .vmga_adapter import (
+    DEFAULT_PROPOSAL_TTL_SECONDS,
+    ApprovalRecord,
+    VMGAGmailAdapter,
+    VMGAProposal,
+    delivery_addresses,
+    header_addresses,
+    load_vmga_policy,
+)
 
 
 def verify_evidence_main(argv: list[str] | None = None) -> int:
@@ -81,10 +91,19 @@ def verify_evidence_main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         integrity = {"state": "cannot_verify", "reason": "malformed_integrity_metadata", "errors": [str(exc)], "warnings": []}
 
+    errors = [
+        f"{segment.name} ends with an unfinished write; the records before it were read"
+        for segment in unfinished_segments(args.path)
+    ]
     payload = {
-        "valid": sequence_result.valid and integrity["state"] == "verified_intact",
+        "valid": not errors and sequence_result.valid and integrity["state"] == "verified_intact",
+        "errors": errors,
         "event_sequence": sequence_result.to_dict(),
         "integrity": integrity,
+        "warnings": [
+            f"{Path(args.path).name}.{number} is not part of the ledger's numbering and was not read"
+            for number in split_numbered_files(args.path)[1]
+        ],
     }
     if args.json:
         print(json.dumps(payload, indent=2))
@@ -93,10 +112,13 @@ def verify_evidence_main(argv: list[str] | None = None) -> int:
     else:
         print("VMGA evidence invalid", file=sys.stderr)
         print(f"- integrity: {integrity['state']} ({integrity['reason']})", file=sys.stderr)
-        for error in sequence_result.errors:
+        for error in [*errors, *sequence_result.errors]:
             print(f"- {error}", file=sys.stderr)
         for error in integrity.get("errors", []):
             print(f"- {error}", file=sys.stderr)
+    if not args.json:
+        for warning in payload["warnings"]:
+            print(f"- warning: {warning}", file=sys.stderr)
     return 0 if payload["valid"] else 2
 
 
@@ -184,7 +206,17 @@ def approval_sign_main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def _proposal_summary(proposal: VMGAProposal) -> dict[str, object]:
+def _address_counts(record: VMGAProposal | ApprovalRecord) -> dict[str, object]:
+    """Recipient counts for reviewers. recipient_count covers To, Cc and Bcc."""
+    return {
+        "recipient_count": len(delivery_addresses(record.recipients, record.parameters)),
+        "cc_count": len(header_addresses(record.parameters, "cc")),
+        "bcc_count": len(header_addresses(record.parameters, "bcc")),
+        "has_reply_to": bool(header_addresses(record.parameters, "reply_to")),
+    }
+
+
+def _proposal_summary(proposal: VMGAProposal, ttl_seconds: int | None) -> dict[str, object]:
     return {
         "proposal_id": proposal.proposal_id,
         "proposal_hash": proposal.compute_hash(),
@@ -192,9 +224,11 @@ def _proposal_summary(proposal: VMGAProposal) -> dict[str, object]:
         "actor_id": proposal.actor_id,
         "thread_id": proposal.thread_id,
         "message_count": len(proposal.message_ids),
-        "recipient_count": len(proposal.recipients),
+        **_address_counts(proposal),
         "attachment_count": len(proposal.attachment_ids),
         "requested_at": proposal.requested_at,
+        # Unknown without the broker's policy: a guess could hide live work.
+        "expired": None if ttl_seconds is None else proposal.is_expired(ttl_seconds, unreadable=True),
         "has_content": bool(proposal.content),
     }
 
@@ -209,7 +243,7 @@ def _approval_summary(approval: ApprovalRecord) -> dict[str, object]:
         "expires_at": approval.expires_at,
         "used": approval.used,
         "message_count": len(approval.message_ids),
-        "recipient_count": len(approval.recipients),
+        **_address_counts(approval),
         "attachment_count": len(approval.attachment_ids),
         "has_content": bool(approval.content),
     }
@@ -263,7 +297,9 @@ def operator_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="Emit JSON")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("list", help="List pending proposals and approvals")
+    policy_help = "Broker policy YAML; used to mark pending proposals as expired"
+    listing = sub.add_parser("list", help="List pending proposals and approvals")
+    listing.add_argument("--policy", default="", help=policy_help)
 
     posture = sub.add_parser("posture", help="Show runtime enforcement posture")
     posture.add_argument("--local", action="store_true", help="Assess local paths instead of querying the broker")
@@ -281,6 +317,7 @@ def operator_main(argv: list[str] | None = None) -> int:
     show = sub.add_parser("show", help="Show one proposal or approval")
     show.add_argument("proposal_id")
     show.add_argument("--verbose", action="store_true", help="Include redacted binding details")
+    show.add_argument("--policy", default="", help=policy_help)
 
     approve = sub.add_parser("approve", help="Submit an approval token to the broker")
     approve.add_argument("proposal_id")
@@ -334,13 +371,21 @@ def operator_main(argv: list[str] | None = None) -> int:
         _print_payload(redact_json(_post_broker_json(args.broker_url, endpoint, payload, bearer_token)), as_json=args.json)
         return 0
 
+    ttl_seconds = None
+    if args.policy:
+        try:
+            ttl_seconds = load_vmga_policy(args.policy).get("proposal_ttl_seconds", DEFAULT_PROPOSAL_TTL_SECONDS)
+        except (OSError, ValueError) as exc:
+            print(f"cannot read policy {args.policy}: {exc}", file=sys.stderr)
+            return 2
+
     store = SQLiteStateStore(args.state_db)
-    pending = store.load_pending_proposals()
+    pending = store.load_pending_proposals(None)
     approvals = store.load_approvals()
 
     if args.command == "list":
         rows = [
-            {"kind": "pending", **_proposal_summary(proposal)}
+            {"kind": "pending", **_proposal_summary(proposal, ttl_seconds)}
             for proposal in pending.values()
         ] + [
             {"kind": "approval", **_approval_summary(approval)}
@@ -351,7 +396,7 @@ def operator_main(argv: list[str] | None = None) -> int:
 
     if args.proposal_id in pending:
         proposal = pending[args.proposal_id]
-        payload = _proposal_summary(proposal)
+        payload = _proposal_summary(proposal, ttl_seconds)
         if args.verbose:
             payload["binding"] = redact_json(proposal.to_dict())
         _print_payload(payload, as_json=args.json)
@@ -451,6 +496,14 @@ def broker_main(argv: list[str] | None = None) -> int:
     if not bearer_token and not args.allow_unauthenticated:
         print(
             f"Refusing unauthenticated broker start; set {args.bearer_token_env} or pass --allow-unauthenticated for loopback development",
+            file=sys.stderr,
+        )
+        return 2
+    unfinished = unfinished_segments(args.ledger)
+    if unfinished:
+        print(
+            f"Refusing to start: {', '.join(str(segment) for segment in unfinished)} ends with an unfinished evidence "
+            "write. See 'Repairing An Unfinished Evidence Write' in docs/deployment_runbook.md",
             file=sys.stderr,
         )
         return 2
