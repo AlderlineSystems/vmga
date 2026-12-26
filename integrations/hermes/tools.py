@@ -59,6 +59,9 @@ def _coerce_tool_args(args: Any, kwargs: Dict[str, Any]) -> Dict[str, Any]:
             tool_args = dict(wrapped)
             break
 
+    for key in BROKER_CONTEXT_KEYS:
+        tool_args.pop(key, None)
+
     for key, value in kwargs.items():
         if key not in BROKER_CONTEXT_KEYS and key not in tool_args:
             tool_args[key] = value
@@ -66,10 +69,10 @@ def _coerce_tool_args(args: Any, kwargs: Dict[str, Any]) -> Dict[str, Any]:
     return tool_args
 
 
-def _resolve_broker_url(args: Any, kwargs: Dict[str, Any]) -> str:
-    if isinstance(args, dict) and isinstance(args.get("broker_url"), str) and args["broker_url"].strip():
-        return args["broker_url"].strip()
-
+# The broker address and token come from the host or its environment only. Tool
+# arguments are written by the model, which could otherwise send the operator's
+# token and the mail to any server.
+def _resolve_broker_url(kwargs: Dict[str, Any]) -> str:
     broker_url = kwargs.get("broker_url")
     if isinstance(broker_url, str) and broker_url.strip():
         return broker_url.strip()
@@ -81,9 +84,7 @@ def _resolve_broker_url(args: Any, kwargs: Dict[str, Any]) -> str:
     raise RuntimeError("VMGA_BROKER_URL is required")
 
 
-def _resolve_broker_token(args: Any, kwargs: Dict[str, Any]) -> Optional[str]:
-    if isinstance(args, dict) and isinstance(args.get("broker_token"), str) and args["broker_token"].strip():
-        return args["broker_token"].strip()
+def _resolve_broker_token(kwargs: Dict[str, Any]) -> Optional[str]:
     broker_token = kwargs.get("broker_token")
     if isinstance(broker_token, str) and broker_token.strip():
         return broker_token.strip()
@@ -93,9 +94,9 @@ def _resolve_broker_token(args: Any, kwargs: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def _send_to_broker(tool_name: str, payload: Dict[str, Any], args: Any, kwargs: Dict[str, Any]) -> str:
+def _send_to_broker(tool_name: str, payload: Dict[str, Any], kwargs: Dict[str, Any]) -> str:
     try:
-        broker_url = _resolve_broker_url(args, kwargs)
+        broker_url = _resolve_broker_url(kwargs)
     except RuntimeError as exc:
         return _denial_json(tool_name, "vmga_broker_missing", str(exc))
 
@@ -108,7 +109,7 @@ def _send_to_broker(tool_name: str, payload: Dict[str, Any], args: Any, kwargs: 
             method="POST",
             headers={"Content-Type": "application/json", "Accept": "application/json"},
         )
-        broker_token = _resolve_broker_token(args, kwargs)
+        broker_token = _resolve_broker_token(kwargs)
         if broker_token:
             req.add_header("Authorization", f"Bearer {broker_token}")
         with request.urlopen(req, timeout=BROKER_TIMEOUT_SECONDS) as response:
@@ -212,7 +213,7 @@ def _handler(tool_name: str, args: Any, kwargs: Dict[str, Any], *, action: str) 
             return _denial_json(tool_name, "vmga_invalid_payload", "content is required")
         extra_payload["recipients"] = recipients
 
-    return _send_to_broker(tool_name, extra_payload, tool_args, kwargs)
+    return _send_to_broker(tool_name, extra_payload, kwargs)
 
 
 def mail_search(args: Any = None, **kwargs) -> str:

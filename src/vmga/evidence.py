@@ -65,6 +65,15 @@ def verify_events(events: Iterable[Dict[str, Any]]) -> EvidenceVerificationResul
 
     for proposal_id, proposal_events in by_proposal.items():
         event_types = [event.get("event_type") for event in proposal_events]
+        if event_types.count("vmga_action_executed") > 1:
+            errors.append(f"{proposal_id}: executed more than once")
+        hashes = {
+            event["proposal_hash"]
+            for event in proposal_events
+            if event.get("event_type") in REQUIRED_SEQUENCE_FOR_EXECUTION and event.get("proposal_hash")
+        }
+        if proposal_id is not None and len(hashes) > 1:
+            errors.append(f"{proposal_id}: proposal_hash differs between proposal, approval and execution")
         if "vmga_action_executed" in event_types:
             for required in REQUIRED_SEQUENCE_FOR_EXECUTION:
                 if required not in event_types:

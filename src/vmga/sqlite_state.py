@@ -75,25 +75,57 @@ class SQLiteStateStore:
                 """
             )
 
+    # Another broker process may have changed these tables since the caller read
+    # them. Saves therefore merge: they never reopen a decided proposal, clear
+    # a used approval, forget a nonce or lift a lockdown.
+
     def save_pending_proposals(self, proposals: Dict[str, VMGAProposal], proposal_ttl_seconds: int = 86400) -> None:
         with self._connect() as conn:
-            conn.execute("DELETE FROM pending_proposals")
+            conn.execute("BEGIN IMMEDIATE")
             conn.executemany(
-                "INSERT INTO pending_proposals (proposal_id, payload) VALUES (?, ?)",
-                [(pid, json.dumps(prop.to_dict(), sort_keys=True)) for pid, prop in proposals.items()],
+                "INSERT OR REPLACE INTO pending_proposals (proposal_id, payload) VALUES (?, ?)",
+                [
+                    (pid, json.dumps(prop.to_dict(), sort_keys=True))
+                    for pid, prop in proposals.items()
+                    if not prop.is_expired(proposal_ttl_seconds)
+                ],
             )
+            conn.execute("DELETE FROM pending_proposals WHERE proposal_id IN (SELECT proposal_id FROM approvals)")
 
-    def load_pending_proposals(self, proposal_ttl_seconds: int = 86400) -> Dict[str, VMGAProposal]:
+    def discard_proposal(self, proposal_id: str) -> None:
+        """Forget a proposal and its approval, unless that approval was used."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM pending_proposals WHERE proposal_id = ?", (proposal_id,))
+            row = conn.execute("SELECT payload FROM approvals WHERE proposal_id = ?", (proposal_id,)).fetchone()
+            if row is not None and not json.loads(row["payload"]).get("used"):
+                conn.execute("DELETE FROM approvals WHERE proposal_id = ?", (proposal_id,))
+
+    def is_decided(self, proposal_id: str) -> bool:
+        """True once any process has stored an approval for this proposal."""
+        with self._connect() as conn:
+            return conn.execute("SELECT 1 FROM approvals WHERE proposal_id = ?", (proposal_id,)).fetchone() is not None
+
+    def load_pending_proposals(self, proposal_ttl_seconds: Optional[int] = 86400) -> Dict[str, VMGAProposal]:
+        """Pending proposals younger than the TTL, or every stored one if it is None."""
         with self._connect() as conn:
             rows = conn.execute("SELECT proposal_id, payload FROM pending_proposals").fetchall()
-        return {row["proposal_id"]: VMGAProposal.from_dict(json.loads(row["payload"])) for row in rows}
+        proposals = {row["proposal_id"]: VMGAProposal.from_dict(json.loads(row["payload"])) for row in rows}
+        if proposal_ttl_seconds is None:
+            return proposals
+        return {pid: prop for pid, prop in proposals.items() if not prop.is_expired(proposal_ttl_seconds)}
 
     def save_approvals(self, approvals: Dict[str, ApprovalRecord]) -> None:
         with self._connect() as conn:
-            conn.execute("DELETE FROM approvals")
+            conn.execute("BEGIN IMMEDIATE")
+            used = {
+                row["proposal_id"]
+                for row in conn.execute("SELECT proposal_id, payload FROM approvals")
+                if json.loads(row["payload"]).get("used")
+            }
             conn.executemany(
-                "INSERT INTO approvals (proposal_id, payload) VALUES (?, ?)",
-                [(pid, json.dumps(app.to_dict(), sort_keys=True)) for pid, app in approvals.items()],
+                "INSERT OR REPLACE INTO approvals (proposal_id, payload) VALUES (?, ?)",
+                [(pid, json.dumps(app.to_dict(), sort_keys=True)) for pid, app in approvals.items() if pid not in used],
             )
 
     def load_approvals(self) -> Dict[str, ApprovalRecord]:
@@ -175,9 +207,8 @@ class SQLiteStateStore:
 
     def save_approval_nonce_state(self, used_nonces: Dict[str, str]) -> None:
         with self._connect() as conn:
-            conn.execute("DELETE FROM approval_nonces")
             conn.executemany(
-                "INSERT INTO approval_nonces (nonce_key, used_at) VALUES (?, ?)",
+                "INSERT OR IGNORE INTO approval_nonces (nonce_key, used_at) VALUES (?, ?)",
                 sorted(used_nonces.items()),
             )
 
@@ -209,11 +240,16 @@ class SQLiteStateStore:
                 INSERT INTO lockdown_state (id, lockdown_active, denial_counts)
                 VALUES (1, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
-                  lockdown_active=excluded.lockdown_active,
+                  lockdown_active=MAX(lockdown_active, excluded.lockdown_active),
                   denial_counts=excluded.denial_counts
                 """,
                 (1 if lockdown_active else 0, json.dumps(denial_counts, sort_keys=True)),
             )
+
+    def clear_lockdown_state(self) -> None:
+        """Lift lockdown. Only the operator reset path may call this."""
+        with self._connect() as conn:
+            conn.execute("DELETE FROM lockdown_state")
 
     def load_lockdown_state(self) -> Tuple[bool, Dict[str, int], bool]:
         with self._connect() as conn:
@@ -257,20 +293,16 @@ class SQLiteStateStore:
                 "corrupted": corrupted,
             }
         except Exception:
-            if fail_closed:
-                return {
-                    "pending_proposals": {},
-                    "approvals": {},
-                    "lockdown_active": True,
-                    "denial_counts": {},
-                    "canary_trip_recorded": False,
-                    "corrupted": True,
-                }
+            # One damaged row must not hide a recorded canary trip.
+            try:
+                canary_trip_recorded = self.load_canary_trip_recorded()
+            except sqlite3.Error:
+                canary_trip_recorded = False
             return {
                 "pending_proposals": {},
                 "approvals": {},
-                "lockdown_active": False,
+                "lockdown_active": fail_closed,
                 "denial_counts": {},
-                "canary_trip_recorded": False,
+                "canary_trip_recorded": canary_trip_recorded,
                 "corrupted": True,
             }

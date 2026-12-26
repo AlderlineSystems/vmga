@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import hmac
@@ -9,7 +10,7 @@ import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 INTEGRITY_VERSION = "vmga-hmac-chain-v1"
 
@@ -137,32 +138,103 @@ def add_integrity_metadata(
     return signed
 
 
-def retained_segment_paths(path: str | Path) -> List[Path]:
+def expired_segment_path(path: str | Path) -> Path:
+    """The oldest segment on its way out: the only file rotation ever deletes."""
     base = Path(path)
-    paths: List[Path] = []
-    index = 1
-    while True:
-        candidate = base.with_name(f"{base.name}.{index}")
-        if not candidate.exists():
-            break
-        paths.append(candidate)
-        index += 1
-    paths.reverse()
-    if base.exists():
-        paths.append(base)
-    return paths
+    return base.with_name(f"{base.name}.expired")
+
+
+def split_numbered_files(path: str | Path) -> Tuple[List[int], List[int]]:
+    """Split the numbered files beside a ledger into rotated segments and others.
+
+    Segments are numbered from 1 without holes, except for the one free slot an
+    interrupted rotation leaves. Anything past a wider hole, such as a dated
+    archive, is not known to be a segment.
+    """
+    base = Path(path)
+    prefix = f"{base.name}."
+    numbers = []
+    if base.parent.is_dir():
+        for candidate in base.parent.iterdir():
+            suffix = candidate.name[len(prefix):]
+            if candidate.name.startswith(prefix) and suffix.isascii() and suffix.isdigit() and suffix[0] != "0":
+                numbers.append(int(suffix))
+    numbers.sort()
+    # With at most one number missing, the item at position i is i + 1 or i + 2.
+    count = sum(1 for index, number in enumerate(numbers) if number <= index + 2)
+    return numbers[:count], numbers[count:]
+
+
+def retained_segment_paths(path: str | Path) -> List[Path]:
+    """Every file known to be part of the ledger, oldest first."""
+    base = Path(path)
+    segments, _ = split_numbered_files(base)
+    candidates = [expired_segment_path(base), *(base.with_name(f"{base.name}.{n}") for n in reversed(segments)), base]
+    return [candidate for candidate in candidates if candidate.exists()]
+
+
+def unfinished_line(segment: str | Path) -> bytes:
+    """Bytes after the last newline: a write that was cut off part way."""
+    try:
+        with open(segment, "rb") as f:
+            if not f.seek(0, os.SEEK_END):
+                return b""
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) == b"\n":
+                return b""
+            f.seek(0)
+            return f.read().rpartition(b"\n")[2]
+    except FileNotFoundError:
+        return b""
+
+
+def unfinished_segments(path: str | Path) -> List[Path]:
+    return [segment for segment in retained_segment_paths(path) if unfinished_line(segment)]
+
+
+def set_aside_unfinished_line(segment: str | Path) -> Optional[Path]:
+    """Move a cut-off line into its own file next to the segment and return that file.
+
+    The copy is on disk before the segment is shortened, and its name depends
+    only on its content, so an interrupted call can simply be repeated.
+    """
+    segment = Path(segment)
+    tail = unfinished_line(segment)
+    if not tail:
+        return None
+    kept = segment.with_name(f"{segment.name}.unfinished-{hashlib.sha256(tail).hexdigest()[:16]}")
+    with open(kept, "wb") as f:
+        f.write(tail)
+        f.flush()
+        os.fsync(f.fileno())
+    sync_directory(segment.parent)
+    with open(segment, "r+b") as f:
+        f.truncate(segment.stat().st_size - len(tail))
+        os.fsync(f.fileno())
+    return kept
+
+
+def sync_directory(folder: Path) -> None:
+    """Make new and renamed files in a folder durable, where the platform can."""
+    with contextlib.suppress(OSError):
+        descriptor = os.open(folder, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
 
 
 def load_segmented_events(path: str | Path) -> List[Dict[str, Any]]:
+    """Every complete record, oldest first. See unfinished_segments() for cut-off lines."""
     events: List[Dict[str, Any]] = []
     for segment in retained_segment_paths(path):
-        with open(segment, "r", encoding="utf-8") as f:
-            for line_no, line in enumerate(f, start=1):
-                if line.strip():
-                    try:
-                        events.append(json.loads(line))
-                    except json.JSONDecodeError as exc:
-                        raise ValueError(f"Invalid JSON in {segment} line {line_no}: {exc}") from exc
+        lines = segment.read_bytes().split(b"\n")[:-1]
+        for line_no, line in enumerate(lines, start=1):
+            if line.strip():
+                try:
+                    events.append(json.loads(line.decode("utf-8")))
+                except ValueError as exc:
+                    raise ValueError(f"Invalid JSON in {segment} line {line_no}: {exc}") from exc
     return events
 
 

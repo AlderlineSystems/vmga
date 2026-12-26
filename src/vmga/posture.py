@@ -12,6 +12,7 @@ from .evidence_integrity import (
     EvidenceHMACConfig,
     load_segmented_events,
     retained_segment_paths,
+    unfinished_segments,
     verify_integrity,
 )
 
@@ -95,6 +96,8 @@ def _evidence_chain_result(config: PostureConfig) -> Dict[str, str]:
 
         checkpoint = SQLiteStateStore(config.state_db_path).load_evidence_head()
         events = load_segmented_events(config.ledger_path)
+        if unfinished_segments(config.ledger_path):
+            return {"state": "cannot_verify", "reason": "unfinished_evidence_write"}
     except Exception as exc:  # noqa: BLE001 - any unreadable input fails closed to cannot_verify
         return {"state": "cannot_verify", "reason": f"unreadable_inputs: {exc}"}
     result = verify_integrity(
@@ -125,7 +128,7 @@ def _ledger_canary_evidence(config: PostureConfig) -> tuple[bool, bool]:
         return any(
             event.get("event_type") == "vmga_canary_tripped"
             for event in load_segmented_events(config.ledger_path)
-        ), False
+        ), bool(unfinished_segments(config.ledger_path))
     except Exception:
         return False, True
 

@@ -225,10 +225,6 @@ MAIL_SEND = {
                 "items": {"type": "string"},
                 "description": "Referenced messages",
             },
-            "broker_url": {
-                "type": "string",
-                "description": "Optional override for the VMGA broker",
-            },
             "actor_id": {
                 "type": "string",
                 "description": "Calling actor id",

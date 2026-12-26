@@ -17,9 +17,12 @@ import hmac
 import json
 import os
 import base64
+import re
 import secrets
+import sys
 import tempfile
 import threading
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 from enum import Enum, auto
@@ -38,6 +41,9 @@ from .evidence_integrity import (
     canonical_json_line,
     load_segmented_events,
     recover_one_ahead,
+    set_aside_unfinished_line,
+    unfinished_segments,
+    verify_integrity,
 )
 from .models import ExecutionRequestEnvelope, PolicyDecision
 from .redaction import redact_text
@@ -116,6 +122,15 @@ class VMGAProposal:
     def compute_hash(self) -> str:
         """SHA-256 hash of canonical serialization."""
         return f"sha256:{hashlib.sha256(self.canonical_json().encode()).hexdigest()}"
+
+    def is_expired(self, ttl_seconds: int, *, unreadable: bool = False) -> bool:
+        """True once the proposal is ttl_seconds old. unreadable is the answer
+        when requested_at cannot be parsed."""
+        try:
+            requested_at = datetime.fromisoformat(self.requested_at)
+            return (datetime.now(timezone.utc) - requested_at).total_seconds() >= ttl_seconds
+        except (TypeError, ValueError):
+            return unreadable
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for serialization."""
@@ -208,6 +223,8 @@ class ApprovalRecord:
     key_id: str = ""
     signature_version: str = ""
     approval_nonce: str = ""
+    justification: str = ""
+    requested_at: str = ""
 
     @staticmethod
     def compute_binding_hash(
@@ -269,6 +286,28 @@ class ApprovalRecord:
             content=proposal.content,
             parameters=dict(proposal.parameters),
             binding_hash=binding_hash,
+            justification=proposal.justification,
+            requested_at=proposal.requested_at,
+        )
+
+    def to_proposal(self) -> VMGAProposal:
+        """Rebuild the proposal this record would execute.
+
+        Its hash must equal the approved proposal_hash. binding_hash alone is
+        unkeyed, so anyone who can write the state store can recompute it.
+        """
+        return VMGAProposal(
+            proposal_id=self.proposal_id,
+            action=GmailAction(self.action),
+            actor_id=self.actor_id,
+            thread_id=self.thread_id,
+            message_ids=self.message_ids,
+            content=self.content,
+            recipients=self.recipients,
+            attachment_ids=self.attachment_ids,
+            parameters=self.parameters,
+            justification=self.justification,
+            requested_at=self.requested_at,
         )
 
     def expected_binding_hash(self) -> str:
@@ -304,6 +343,8 @@ class ApprovalRecord:
             "key_id": self.key_id,
             "signature_version": self.signature_version,
             "approval_nonce": self.approval_nonce,
+            "justification": self.justification,
+            "requested_at": self.requested_at,
         }
 
     @classmethod
@@ -324,6 +365,8 @@ class ApprovalRecord:
             key_id=data.get("key_id", ""),
             signature_version=data.get("signature_version", ""),
             approval_nonce=data.get("approval_nonce", ""),
+            justification=data.get("justification", ""),
+            requested_at=data.get("requested_at", ""),
         )
 
     def to_execution_payload(self) -> Dict[str, Any]:
@@ -341,8 +384,31 @@ class ApprovalRecord:
         }
 
 
+def header_addresses(parameters: Dict[str, Any], header: str) -> List[Any]:
+    """Addresses held in one header parameter, which may be a string or a list."""
+    value = parameters.get(header)
+    if value is None or value == "":
+        return []
+    return list(value) if isinstance(value, (list, tuple)) else [value]
+
+
+def delivery_addresses(recipients: Sequence[str], parameters: Dict[str, Any]) -> List[Any]:
+    """Every address a message is delivered to: To, Cc and Bcc."""
+    return [*recipients, *header_addresses(parameters, "cc"), *header_addresses(parameters, "bcc")]
+
+
+def scannable_text(*parts: Any) -> str:
+    """Fold text so line wraps, case and look-alike encodings cannot hide a term."""
+    text = unicodedata.normalize("NFKC", " ".join(str(part) for part in parts if part))
+    text = "".join(char for char in text if unicodedata.category(char) != "Cf")
+    return " ".join(text.replace("\u2019", "'").casefold().split())
+
+
 class VMGAPolicy:
     """Gmail-specific policy evaluation layer."""
+
+    # Exactly one bare address. Anything else cannot be proven internal.
+    BARE_ADDRESS = re.compile(r"[^\s@,;<>\"]+@([^\s@,;<>\"]+)")
 
     TOP_LEVEL_KEYS = {
         "vmga_version", "profile", "description", "allowed_actions", "denied_actions",
@@ -361,6 +427,17 @@ class VMGAPolicy:
         "baseline_denies": {"financial_instructions", "credential_transmission", "mfa_recovery_handling", "bulk_forwarding"},
         "draft_policy": {"max_length", "require_justification", "allow_external_recipients"},
     }
+    BOOLEAN_KEYS = {
+        "kinetic_requires_approval", "external_domain_deny", "log_external_senders",
+        "content_analysis_enabled", "enforce_risk_threshold", "ledger_required_for_kinetic",
+        "enabled", "require_justification", "allow_external_recipients",
+        *NESTED_KEYS["approval_required"], *NESTED_KEYS["baseline_denies"],
+    }
+    MINIMUM_INTEGERS = {
+        "lockdown_threshold": 1, "proposal_ttl_seconds": 1, "max_length": 0, "max_risk_score_auto_allow": 0,
+    }
+    MAX_APPROVAL_SECONDS = 365 * 86400
+    STRING_LIST_KEYS = {"label_allowlist", "internal_domains", "approver_allowlist"}
     VALID_RISK_INDICATORS = set(ContentRisk().__dict__.keys())
 
     def __init__(self, profile: str, rules: Dict[str, Any]):
@@ -369,37 +446,37 @@ class VMGAPolicy:
         self.validate_rules(rules)
 
         domain_policy = rules.get("domain_policy", {})
-        self.internal_domains: Set[str] = set(
-            domain_policy.get("internal_domains", rules.get("internal_domains", ["company.com"]))
-        )
+        self.internal_domains: Set[str] = {
+            domain.lower()
+            for domain in domain_policy.get("internal_domains", rules.get("internal_domains", ["company.com"]))
+        }
         self.external_domain_deny = domain_policy.get("external_domain_deny", rules.get("external_domain_deny", True))
         self.log_external_senders = domain_policy.get("log_external_senders", rules.get("log_external_senders", True))
 
-        self.allowed_actions: Set[str] = set(rules.get("allowed_actions", []))
-        self.denied_actions: Set[str] = set(rules.get("denied_actions", []))
+        # An empty allowlist allows nothing. Only a missing one means "no list".
+        self.has_action_allowlist = "allowed_actions" in rules
+        self.allowed_actions: Set[str] = {action.lower() for action in rules.get("allowed_actions", [])}
+        self.denied_actions: Set[str] = {action.lower() for action in rules.get("denied_actions", [])}
 
-        approval_required = rules.get("approval_required", {})
+        # These six require approval unless approval_required says otherwise, even
+        # when kinetic_requires_approval is false. The rest follow that default.
         self.approval_required_per_action: Dict[str, bool] = {
-            "create_draft": approval_required.get("create_draft", True),
-            "archive": approval_required.get("archive", True),
-            "apply_label": approval_required.get("apply_label", True),
-            "send": approval_required.get("send", True),
-            "forward": approval_required.get("forward", True),
-            "delete": approval_required.get("delete", True),
+            "create_draft": True, "archive": True, "apply_label": True,
+            "send": True, "forward": True, "delete": True,
+            **rules.get("approval_required", {}),
         }
-
-        kinetic_policy = rules.get("kinetic_policy", {})
-        self.kinetic_requires_approval = kinetic_policy.get("requires_approval", rules.get("kinetic_requires_approval", True))
+        self.kinetic_requires_approval = rules.get("kinetic_requires_approval", True)
 
         draft_policy = rules.get("draft_policy", {})
         self.draft_max_length = draft_policy.get("max_length", 5000)
         self.draft_require_justification = draft_policy.get("require_justification", True)
         self.draft_allow_external_recipients = draft_policy.get("allow_external_recipients", False)
 
+        self.has_label_allowlist = "label_allowlist" in rules
         self.label_allowlist: Set[str] = set(rules.get("label_allowlist", []))
 
         approval_workflow = rules.get("approval_workflow", {})
-        self.approval_expiry_seconds = self._parse_duration(approval_workflow.get("expiration", "3600"))
+        self.approval_expiry_seconds = self._parse_duration(approval_workflow.get("expiration", 3600))
         self.approver_allowlist: Set[str] = set(approval_workflow.get("approver_allowlist", []))
 
         content_analysis = rules.get("content_analysis", {})
@@ -433,14 +510,18 @@ class VMGAPolicy:
             raise ValueError(f"Unknown VMGA policy field(s): {', '.join(sorted(unknown))}")
 
         for key, allowed_keys in cls.NESTED_KEYS.items():
-            value = rules.get(key)
-            if value is None:
+            if key not in rules:
                 continue
+            value = rules[key]
             if not isinstance(value, dict):
                 raise ValueError(f"VMGA policy field '{key}' must be a mapping")
             nested_unknown = set(value) - allowed_keys
             if nested_unknown:
                 raise ValueError(f"Unknown VMGA policy field(s) under '{key}': {', '.join(sorted(nested_unknown))}")
+            cls._validate_value_types(value, f"{key}.")
+        cls._validate_value_types(rules)
+        if "expiration" in rules.get("approval_workflow", {}):
+            cls._parse_duration(rules["approval_workflow"]["expiration"])
 
         for list_key in ("allowed_actions", "denied_actions"):
             actions = rules.get(list_key, [])
@@ -457,28 +538,62 @@ class VMGAPolicy:
         if invalid_indicators:
             raise ValueError(f"Unknown VMGA risk indicator(s): {', '.join(sorted(invalid_indicators))}")
 
+    @classmethod
+    def _validate_value_types(cls, section: Dict[str, Any], prefix: str = "") -> None:
+        """Reject values Python would coerce: a blank or quoted YAML boolean
+        ("false" is truthy, blank is falsy) silently flips a control."""
+        for key, value in section.items():
+            name = f"VMGA policy field '{prefix}{key}'"
+            if key in cls.BOOLEAN_KEYS and not isinstance(value, bool):
+                raise ValueError(f"{name} must be true or false")
+            minimum = cls.MINIMUM_INTEGERS.get(key)
+            if minimum is not None and (type(value) is not int or value < minimum):
+                raise ValueError(f"{name} must be an integer of at least {minimum}")
+            if key in cls.STRING_LIST_KEYS and not (
+                isinstance(value, list) and all(isinstance(item, str) for item in value)
+            ):
+                raise ValueError(f"{name} must be a list of strings")
+
     @staticmethod
     def _decision(allowed: bool, reason: str, rule_id: str, error_code: Optional[str] = None) -> PolicyDecision:
         return PolicyDecision(allowed=allowed, reason=reason, rule_id=rule_id, error_code=error_code or rule_id)
 
-    def _parse_duration(self, value: Any) -> int:
-        if isinstance(value, int):
-            return value
-        if isinstance(value, str):
-            if value.endswith('h'):
-                return int(value[:-1]) * 3600
-            if value.endswith('m'):
-                return int(value[:-1]) * 60
-            return int(value)
-        return 3600
+    @classmethod
+    def _parse_duration(cls, value: Any) -> int:
+        """Whole seconds from 3600, "3600", "60m" or "1h". Nothing else is guessed at."""
+        match = re.fullmatch(r"([0-9]{1,9})([mh]?)", str(value)) if type(value) in {int, str} else None
+        seconds = int(match.group(1)) * {"": 1, "m": 60, "h": 3600}[match.group(2)] if match else 0
+        if not 1 <= seconds <= cls.MAX_APPROVAL_SECONDS:
+            raise ValueError(
+                "VMGA policy field 'approval_workflow.expiration' must be 1 second to 365 days, "
+                "as whole seconds or like '60m' or '1h'"
+            )
+        return seconds
 
     def classify_action(self, action: GmailAction) -> ActionClass:
         non_kinetic = {GmailAction.READ, GmailAction.SUMMARIZE, GmailAction.CLASSIFY,
                       GmailAction.EXTRACT_ENTITIES, GmailAction.RECOMMEND_DRAFT}
         return ActionClass.NON_KINETIC if action in non_kinetic else ActionClass.KINETIC
 
+    def _is_internal_address(self, address: Any) -> bool:
+        match = self.BARE_ADDRESS.fullmatch(address) if isinstance(address, str) else None
+        return match is not None and match.group(1).lower() in self.internal_domains
+
+    def evaluate_proposal_risk(self, proposal: VMGAProposal, sender: str) -> ContentRisk:
+        """Risk of everything the proposal would send, not only its body and To line."""
+        parameters = proposal.parameters
+        risk = self.evaluate_content_risk(
+            scannable_text(parameters.get("subject"), proposal.content),
+            sender,
+            delivery_addresses(proposal.recipients, parameters),
+        )
+        # Reply-To delivers nothing now, but it routes the answers outside.
+        if not all(self._is_internal_address(item) for item in header_addresses(parameters, "reply_to")):
+            risk.external_recipient = True
+        return risk
+
     def evaluate_content_risk(self, content: str, sender: str, recipients: List[str]) -> ContentRisk:
-        content_lower = content.lower() if content else ""
+        content_lower = scannable_text(content)
         risk = ContentRisk()
 
         risk.payment_mention = any(term in content_lower for term in [
@@ -509,22 +624,27 @@ class VMGAPolicy:
         recipient_count = len(recipients) if recipients else 0
         risk.bulk_operation = recipient_count > 10
 
-        sender_domain = sender.split("@")[-1] if "@" in sender else ""
+        sender_domain = sender.split("@")[-1].lower() if "@" in sender else ""
         risk.unknown_sender = sender_domain not in self.internal_domains
-
-        for recipient in recipients:
-            recip_domain = recipient.split("@")[-1] if "@" in recipient else ""
-            if recip_domain not in self.internal_domains:
-                risk.external_recipient = True
-                break
+        risk.external_recipient = not all(self._is_internal_address(item) for item in recipients or [])
 
         return risk
+
+    # Decisions a human may override by approving. Every other refusal is final.
+    REVIEW_RULES = {
+        "vmga_kinetic_approval_required",
+        "vmga_high_risk_review_required",
+        "vmga_draft_justification_required",
+    }
+
+    def approver_allowed(self, approver_id: str) -> bool:
+        return not self.approver_allowlist or approver_id in self.approver_allowlist
 
     def evaluate(self, proposal: VMGAProposal, content_risk: ContentRisk) -> PolicyDecision:
         action_class = self.classify_action(proposal.action)
         action_str = proposal.action.value
 
-        if self.allowed_actions and action_str not in self.allowed_actions:
+        if self.has_action_allowlist and action_str not in self.allowed_actions:
             return self._decision(False, f"Action '{action_str}' not in allowlist", "vmga_not_allowed")
 
         if action_str in self.denied_actions:
@@ -567,17 +687,26 @@ class VMGAPolicy:
                 if proposal.action in [GmailAction.SEND, GmailAction.FORWARD]:
                     return self._decision(False, "External recipients denied for send/forward actions", "vmga_external_recipient_deny")
 
-            high_risk_present = any(getattr(content_risk, indicator, False) for indicator in self.high_risk_indicators)
+            label = proposal.parameters.get("label")
+            if proposal.action == GmailAction.APPLY_LABEL and self.has_label_allowlist and label is not None:
+                if label not in self.label_allowlist:
+                    return self._decision(False, "Label is not in the label allowlist", "vmga_label_not_allowed")
 
-            if high_risk_present and requires_approval:
+            if any(getattr(content_risk, indicator, False) for indicator in self.high_risk_indicators):
                 return self._decision(False, "High-risk content indicators present", "vmga_high_risk_review_required")
 
             if requires_approval:
                 return self._decision(False, "Kinetic action requires approval", "vmga_kinetic_approval_required")
 
+            if self.enforce_risk_threshold and content_risk.score > self.max_risk_score_auto_allow:
+                return self._decision(False, "Risk score is above the auto-allow limit", "vmga_high_risk_review_required")
+
             return self._decision(True, "Kinetic action auto-allowed", "vmga_kinetic_auto_allow")
 
         return self._decision(False, "Policy evaluation requires review", "vmga_review_required")
+
+
+DEFAULT_PROPOSAL_TTL_SECONDS = 86400
 
 
 class VMGAStateStore:
@@ -738,25 +867,27 @@ class VMGAStateStore:
 
     def load_pending_proposals(self, proposal_ttl_seconds: int = 86400) -> Dict[str, VMGAProposal]:
         """Load pending proposals from disk with TTL filtering."""
-        if not self.pending_path.exists():
-            return {}
-        try:
-            with open(self.pending_path, 'r') as f:
-                data = json.load(f)
+        return self._read_pending(proposal_ttl_seconds)[0]
 
-            now = datetime.now(timezone.utc)
-            valid = {}
-            for pid, prop_data in data.items():
-                try:
-                    requested_at = datetime.fromisoformat(prop_data.get("requested_at", ""))
-                    if (now - requested_at).total_seconds() < proposal_ttl_seconds:
-                        valid[pid] = VMGAProposal.from_dict(prop_data)
-                except (ValueError, TypeError):
-                    # Invalid timestamp, keep it (conservative GC - don't delete what we can't parse)
-                    valid[pid] = VMGAProposal.from_dict(prop_data)
-            return valid
-        except (json.JSONDecodeError, KeyError, OSError):
-            return {}
+    @staticmethod
+    def _read_records(path: Path, decode: Callable[[Dict[str, Any]], Any]) -> Tuple[Dict[str, Any], bool]:
+        """Decode one state file. Returns (records, damaged).
+
+        A missing file is an empty store. A file or record that cannot be
+        decoded in full is damage, and none of that file is used.
+        """
+        if not path.exists():
+            return {}, False
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return {key: decode(record) for key, record in data.items()}, False
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return {}, True
+
+    def _read_pending(self, proposal_ttl_seconds: int) -> Tuple[Dict[str, VMGAProposal], bool]:
+        proposals, damaged = self._read_records(self.pending_path, VMGAProposal.from_dict)
+        # A proposal with an unreadable timestamp is kept here and refused at approval.
+        return {pid: prop for pid, prop in proposals.items() if not prop.is_expired(proposal_ttl_seconds)}, damaged
 
     def save_approvals(self, approvals: Dict[str, ApprovalRecord]) -> None:
         """Persist approvals to disk."""
@@ -765,14 +896,7 @@ class VMGAStateStore:
 
     def load_approvals(self) -> Dict[str, ApprovalRecord]:
         """Load approvals from disk."""
-        if not self.approvals_path.exists():
-            return {}
-        try:
-            with open(self.approvals_path, 'r') as f:
-                data = json.load(f)
-            return {pid: ApprovalRecord.from_dict(app_data) for pid, app_data in data.items()}
-        except (json.JSONDecodeError, KeyError, OSError):
-            return {}
+        return self._read_records(self.approvals_path, ApprovalRecord.from_dict)[0]
 
     def save_lockdown_state(self, lockdown_active: bool, denial_counts: Dict[str, int]) -> None:
         """Persist lockdown state and denial counts."""
@@ -790,11 +914,13 @@ class VMGAStateStore:
         if not lockdown_path.exists():
             return False, {}, False
         try:
-            with open(lockdown_path, 'r') as f:
-                data = json.load(f)
-            return data.get("lockdown_active", False), data.get("denial_counts", {}), False
-        except (json.JSONDecodeError, KeyError, OSError):
-            return False, {}, True  # Signal corruption
+            data = json.loads(lockdown_path.read_text(encoding="utf-8"))
+            lockdown_active, denial_counts = data["lockdown_active"], data.get("denial_counts", {})
+            if isinstance(lockdown_active, bool) and isinstance(denial_counts, dict):
+                return lockdown_active, denial_counts, False
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return False, {}, True  # Signal corruption
 
     def save_evidence_head(self, checkpoint: EvidenceCheckpoint) -> None:
         self._atomic_write_json(self.evidence_head_path, checkpoint.to_dict())
@@ -842,22 +968,8 @@ class VMGAStateStore:
         # Check for corruption in any file
         lockdown_active, denial_counts, lockdown_corrupted = self.load_lockdown_state()
 
-        # Try to load other state (but catch corruption)
-        pending_corrupted = False
-        approvals_corrupted = False
-
-        try:
-            pending = self.load_pending_proposals(proposal_ttl_seconds)
-        except Exception:
-            pending = {}
-            pending_corrupted = True
-
-        try:
-            approvals = self.load_approvals()
-        except Exception:
-            approvals = {}
-            approvals_corrupted = True
-
+        pending, pending_corrupted = self._read_pending(proposal_ttl_seconds)
+        approvals, approvals_corrupted = self._read_records(self.approvals_path, ApprovalRecord.from_dict)
         any_corrupted = lockdown_corrupted or pending_corrupted or approvals_corrupted
 
         if fail_closed and any_corrupted:
@@ -904,7 +1016,7 @@ class VMGAGmailAdapter:
         self.state_store = state_store or VMGAStateStore()
         self.strict_mode = strict_mode
         self.ledger_required_for_kinetic = policy_rules.get("ledger_required_for_kinetic", True)
-        self.proposal_ttl_seconds = policy_rules.get("proposal_ttl_seconds", 86400)  # Default 24h
+        self.proposal_ttl_seconds = policy_rules.get("proposal_ttl_seconds", DEFAULT_PROPOSAL_TTL_SECONDS)
         self.fail_closed_on_corrupted_state = fail_closed_on_corrupted_state
         if approval_auth not in {"hmac", "signature"}:
             raise ValueError("approval_auth must be 'hmac' or 'signature'")
@@ -919,7 +1031,11 @@ class VMGAGmailAdapter:
         )
         self.pending_proposals: Dict[str, VMGAProposal] = state["pending_proposals"]
         self.approvals: Dict[str, ApprovalRecord] = state["approvals"]
-        self.lockdown_active: bool = state["lockdown_active"]
+        # The store decides whether VMGA is locked down, so an old flag in memory
+        # cannot undo a reset. Denial counts are still per process, which is one
+        # reason to run a single broker. This latch covers only a lockdown that
+        # is not in the store: state was damaged, or it could not be saved.
+        self._unsaved_lockdown = bool(state["lockdown_active"] and state.get("corrupted"))
         self.denial_counts: Dict[str, int] = state["denial_counts"]
         self.canary_trip_recorded = bool(state.get("canary_trip_recorded", False))
 
@@ -950,10 +1066,12 @@ class VMGAGmailAdapter:
         else:
             self.signature_readiness = {"state": "verified_intact", "reason": "configured"}
 
+        # Head of a record already in the ledger whose checkpoint failed to save.
+        self._unsaved_evidence_head: Optional[EvidenceCheckpoint] = None
         self.evidence_hmac = EvidenceHMACConfig.from_env()
         if self.evidence_hmac is not None:
             self._recover_evidence_head_if_one_ahead()
-
+            self._set_aside_unfinished_evidence()
 
     def _compute_signature_readiness(self) -> Dict[str, str]:
         """Report whether signature approval mode is operative, not merely declared.
@@ -982,10 +1100,19 @@ class VMGAGmailAdapter:
 
     def _save_state(self) -> None:
         """Save all state including lockdown and TTL-filtered proposals."""
-        self.state_store.save_pending_proposals(self.pending_proposals, self.proposal_ttl_seconds)
+        # Approvals first: a stored approval is what stops a proposal reopening.
         self.state_store.save_approvals(self.approvals)
-        self.state_store.save_lockdown_state(self.lockdown_active, self.denial_counts)
+        self.state_store.save_pending_proposals(self.pending_proposals, self.proposal_ttl_seconds)
+        self._save_lockdown_state()
         self.state_store.save_approval_nonce_state(self._used_approval_nonces)
+
+    def _save_lockdown_state(self) -> None:
+        # A shared store keeps a lockdown it already holds, so pass on only a new
+        # one. Repeating what was read earlier could undo a reset made since.
+        is_shared = hasattr(self.state_store, "clear_lockdown_state")
+        active = self._unsaved_lockdown if is_shared else self.is_locked_down()
+        self.state_store.save_lockdown_state(active, self.denial_counts)
+        self._unsaved_lockdown = False
 
     @staticmethod
     def _proposal_correlation_id(proposal: Optional[VMGAProposal]) -> Optional[str]:
@@ -1051,6 +1178,32 @@ class VMGAGmailAdapter:
                 self._save_evidence_head(recovered)
         except Exception:
             return
+
+    def _set_aside_unfinished_evidence(self) -> None:
+        """After a crash in the middle of a write, move the cut-off line to its own file.
+
+        Only if every complete record matches the checkpoint. Otherwise nothing
+        is changed and the ledger refuses new events until it is repaired.
+        """
+        ledger_path = getattr(getattr(self.vesta, "audit_ledger", None), "path", None)
+        if ledger_path is None:
+            return
+        try:
+            unfinished = unfinished_segments(ledger_path)
+            if not unfinished:
+                return
+            result = verify_integrity(
+                load_segmented_events(ledger_path),
+                checkpoint=self._load_evidence_head(),
+                keyring={self.evidence_hmac.key_id: self.evidence_hmac.key},
+            )
+            if result.state != "verified_intact":
+                raise ValueError(f"the records before it are {result.state} ({result.reason})")
+            for segment in unfinished:
+                kept = set_aside_unfinished_line(segment)
+                print(f"[VMGA WARNING] Moved an unfinished evidence write to {kept}", file=sys.stderr)
+        except Exception as exc:
+            print(f"[VMGA ERROR] Left an unfinished evidence write in place: {exc}", file=sys.stderr)
 
     @staticmethod
     def approval_time_window(now: Optional[datetime] = None, *, window_seconds: int = 300) -> str:
@@ -1251,7 +1404,7 @@ class VMGAGmailAdapter:
             self._log_proposal_received(None, result["status"], None, ContentRisk(), result["rule_id"], result["reason"])
             return result
 
-        if self.lockdown_active:
+        if self.is_locked_down():
             result = {
                 "status": "LOCKDOWN", "proposal_id": None, "proposal_hash": None,
                 "reason": "VMGA is in lockdown state due to repeated violations",
@@ -1271,18 +1424,20 @@ class VMGAGmailAdapter:
             requested_at=now.isoformat(),
         )
 
-        content_risk = self.vmga_policy.evaluate_content_risk(content or "", sender, recipients or [])
+        content_risk = self.vmga_policy.evaluate_proposal_risk(proposal, sender)
         decision = self.vmga_policy.evaluate(proposal, content_risk)
 
         is_kinetic = self.vmga_policy.classify_action(proposal.action) == ActionClass.KINETIC
 
         if decision.allowed:
             status = "ALLOW"
-        elif decision.rule_id in ["vmga_kinetic_approval_required", "vmga_high_risk_review_required", "vmga_draft_justification_required"]:
+        elif decision.rule_id in self.vmga_policy.REVIEW_RULES:
             status = "REVIEW_REQUIRED"
             self.pending_proposals[proposal.proposal_id] = proposal
             if not self._save_state_with_fail_closed(is_kinetic, proposal=proposal, operation="proposal_pending"):
-                # State save failed for kinetic action
+                # Part of the save may have reached the store. The caller is told
+                # DENY, so the proposal must not stay open for approval.
+                self._withdraw_proposal(proposal.proposal_id)
                 return {
                     "status": "DENY", "proposal_id": proposal.proposal_id,
                     "proposal_hash": proposal.compute_hash(),
@@ -1297,10 +1452,11 @@ class VMGAGmailAdapter:
             status = "DENY"
             self.denial_counts[actor_id] = self.denial_counts.get(actor_id, 0) + 1
             if self.denial_counts[actor_id] >= self.vmga_policy.lockdown_threshold:
-                self.lockdown_active = True
                 status = "LOCKDOWN"
                 self._log_lockdown_event(actor_id, proposal)
-                self._save_state()  # Persist lockdown state immediately
+                self._enter_lockdown()
+            else:
+                self._try_save_lockdown_state()  # A restart must not reset the count
 
         # Log proposal - fail closed for kinetic if ledger fails
         log_success = self._log_proposal_received(proposal, status, decision, content_risk)
@@ -1308,8 +1464,8 @@ class VMGAGmailAdapter:
             self._log_proposal_pressure_signals(proposal, status, decision, content_risk)
         if is_kinetic and self.ledger_required_for_kinetic and not log_success:
             # Trigger lockdown on ledger failure for kinetic actions
-            self.lockdown_active = True
-            status = "LOCKDOWN"
+            self._withdraw_proposal(proposal.proposal_id)
+            self._enter_lockdown()
             self._log_lockdown_event(actor_id, proposal)
             return {
                 "status": "LOCKDOWN", "proposal_id": proposal.proposal_id,
@@ -1351,6 +1507,60 @@ class VMGAGmailAdapter:
                 return False
             return True  # Non-kinetic can tolerate state save failures
 
+    def _enter_lockdown(self) -> None:
+        """Lock down now and make it survive a restart."""
+        self._unsaved_lockdown = True
+        self._try_save_lockdown_state()
+
+    def _try_save_lockdown_state(self) -> None:
+        try:
+            self._save_lockdown_state()
+        except Exception:
+            import sys
+            print("[VMGA CRITICAL] Lockdown state could not be persisted", file=sys.stderr)
+
+    def _withdraw_proposal(self, proposal_id: str, *, reopen: Optional[VMGAProposal] = None) -> None:
+        """Undo a stored proposal or approval, optionally returning it to pending.
+
+        If the stored copy cannot be removed, a restart would bring it back, so
+        lock down instead.
+        """
+        import sys
+        self.approvals.pop(proposal_id, None)
+        self.pending_proposals.pop(proposal_id, None)
+        if reopen is not None:
+            self.pending_proposals[proposal_id] = reopen
+        discard = getattr(self.state_store, "discard_proposal", None)
+        try:
+            if discard is not None:
+                discard(proposal_id)
+            else:
+                self._save_state()
+        except Exception:
+            print("[VMGA CRITICAL] State rollback failed", file=sys.stderr)
+            self._enter_lockdown()
+            return
+        if discard is not None and reopen is not None:
+            try:
+                self._save_state()
+            except Exception:
+                print("[VMGA ERROR] Reopened proposal could not be persisted", file=sys.stderr)
+
+    def is_locked_down(self) -> bool:
+        """True if this process, or another one sharing the store, is locked down."""
+        if self._unsaved_lockdown:
+            return True
+        active, _, damaged = self.state_store.load_lockdown_state()
+        return bool(active) or (damaged and self.fail_closed_on_corrupted_state)
+
+    @property
+    def lockdown_active(self) -> bool:
+        return self.is_locked_down()
+
+    @lockdown_active.setter
+    def lockdown_active(self, active: bool) -> None:
+        self._unsaved_lockdown = bool(active)
+
     def approve_proposal(
         self,
         proposal_id: str,
@@ -1371,7 +1581,7 @@ class VMGAGmailAdapter:
         if self.approval_auth == "hmac" and approval_token is None:
             raise TypeError("approval_token is required in HMAC approval mode")
         with self._state_lock:
-            return self._approve_proposal_locked(
+            result = self._approve_proposal_locked(
                 proposal_id,
                 approver_id,
                 approval_token or "",
@@ -1381,6 +1591,9 @@ class VMGAGmailAdapter:
                 key_id=key_id,
                 signature_version=signature_version,
             )
+            if result["status"] != "APPROVED":
+                self._log_authorization_denied("approval", proposal_id, result["error_code"], approver_id)
+            return result
 
     def _approve_proposal_locked(
         self,
@@ -1395,14 +1608,24 @@ class VMGAGmailAdapter:
         signature_version: str = "vmga-approval-ed25519-v1",
     ) -> Dict[str, Any]:
         """Approve a pending proposal while holding the adapter state lock."""
+        if self.is_locked_down():
+            return {"status": "LOCKDOWN", "error": "VMGA is in lockdown", "error_code": "vmga_lockdown_active"}
+
         # Check approver allowlist if configured
-        if self.vmga_policy.approver_allowlist and approver_id not in self.vmga_policy.approver_allowlist:
+        if not self.vmga_policy.approver_allowed(approver_id):
             return {"status": "DENY", "error": "Approver not in allowlist", "error_code": "vmga_approver_unauthorized"}
+
+        is_decided = getattr(self.state_store, "is_decided", None)
+        if is_decided is not None and proposal_id in self.pending_proposals and is_decided(proposal_id):
+            del self.pending_proposals[proposal_id]  # Approved by another process sharing this store
 
         if proposal_id not in self.pending_proposals:
             return {"status": "ERROR", "error": "Proposal not found or expired", "error_code": "vmga_proposal_not_found"}
 
         proposal = self.pending_proposals[proposal_id]
+        if proposal.is_expired(self.proposal_ttl_seconds, unreadable=True):
+            self._withdraw_proposal(proposal_id)
+            return {"status": "ERROR", "error": "Proposal not found or expired", "error_code": "vmga_proposal_not_found"}
         proposal_hash = proposal.compute_hash()
 
         token_hash = ""
@@ -1449,18 +1672,14 @@ class VMGAGmailAdapter:
 
         # Save state with fail-closed
         if not self._save_state_with_fail_closed(True, proposal=proposal, operation="proposal_approved"):
-            # Rollback
-            self.pending_proposals[proposal_id] = proposal
-            del self.approvals[proposal_id]
+            self._withdraw_proposal(proposal_id, reopen=proposal)
             return {"status": "DENY", "error": "Failed to persist approval state", "error_code": "vmga_state_persist_failed"}
 
         # Log approval - fail closed
         log_success = self._log_proposal_approved(proposal, approver_id, token_hash, expires_at, record)
         if self.ledger_required_for_kinetic and not log_success:
-            # Rollback and lockdown
-            self.pending_proposals[proposal_id] = proposal
-            del self.approvals[proposal_id]
-            self.lockdown_active = True
+            self._withdraw_proposal(proposal_id, reopen=proposal)
+            self._enter_lockdown()
             return {"status": "LOCKDOWN", "error": "Ledger failure triggered lockdown", "error_code": "vmga_ledger_failure_lockdown"}
 
         return {
@@ -1494,6 +1713,10 @@ class VMGAGmailAdapter:
                     # Reset after lockout period
                     del self._failed_token_attempts[attempt_key]
 
+        # The configured mode decides which proof is needed, never the record.
+        if approval.approval_auth != self.approval_auth:
+            return False, "Approval was granted under a different approval mode", "vmga_approval_auth_mismatch"
+
         # Verify hash binding
         if approval.proposal_hash != proposal_hash:
             self._record_failed_attempt(attempt_key, now)
@@ -1511,6 +1734,19 @@ class VMGAGmailAdapter:
         elif self.strict_mode:
             self._record_failed_attempt(attempt_key, now)
             return False, "Approval binding hash missing", "vmga_approval_binding_missing"
+
+        # The token or signature covers proposal_hash, so the stored fields
+        # that will be executed must still hash to it.
+        try:
+            executes_approved_content = approval.to_proposal().compute_hash() == approval.proposal_hash
+        except (TypeError, ValueError):
+            executes_approved_content = False
+        if not executes_approved_content:
+            self._record_failed_attempt(attempt_key, now)
+            error = "Approval content does not match the approved proposal hash"
+            if not approval.requested_at:
+                error += "; it has no request time, as in approvals saved by v0.3.0 or earlier: submit a new proposal and approve that"
+            return False, error, "vmga_approval_binding_mismatch"
 
         if approval.approval_auth == "signature":
             if not approval.signature or not approval.signature_payload:
@@ -1533,6 +1769,9 @@ class VMGAGmailAdapter:
                 if entry is None or entry.get("algorithm") != "ed25519":
                     self._record_failed_attempt(attempt_key, now)
                     return False, "Approval signature key cannot verify", "vmga_signature_key_unknown"
+                # A retired key still verifies what it signed. A revoked one never does.
+                if entry.get("status") in {"revoked", "removed"}:
+                    return False, "Approval key has been revoked", "vmga_signature_key_inactive"
                 public_key = self._load_ed25519_public_key(entry["public_key"])
                 public_key.verify(
                     base64.b64decode(approval.signature),
@@ -1568,6 +1807,14 @@ class VMGAGmailAdapter:
         # Check not already used
         if approval.used:
             return False, "Approval already used", "vmga_approval_already_used"
+
+        # The policy may have been tightened since the approval was granted.
+        if not self.vmga_policy.approver_allowed(approver_id):
+            return False, "Approver no longer in allowlist", "vmga_approver_unauthorized"
+        proposal = approval.to_proposal()
+        decision = self.vmga_policy.evaluate(proposal, self.vmga_policy.evaluate_proposal_risk(proposal, sender=""))
+        if not decision.allowed and decision.rule_id not in self.vmga_policy.REVIEW_RULES:
+            return False, decision.reason, decision.rule_id
 
         return True, "Valid", "vmga_approval_valid"
 
@@ -1611,8 +1858,15 @@ class VMGAGmailAdapter:
         self, proposal_id: str, proposal_hash: str, approval_token: str, executor_fn: Callable,
     ) -> Dict[str, Any]:
         """Execute an approved proposal while holding the adapter execution lock."""
+        def refuse(status: str, reason: str, code: str) -> Dict[str, Any]:
+            self._log_authorization_denied("execution", proposal_id, code)
+            return {"status": status, "error": reason, "error_code": code, "rule_id": code}
+
+        if self.is_locked_down():
+            return refuse("LOCKDOWN", "VMGA is in lockdown", "vmga_lockdown_active")
+
         if proposal_id not in self.approvals:
-            return {"status": "DENY", "error": "Approval not found", "error_code": "vmga_approval_not_found"}
+            return refuse("DENY", "Approval not found", "vmga_approval_not_found")
 
         approval = self.approvals[proposal_id]
 
@@ -1620,13 +1874,21 @@ class VMGAGmailAdapter:
         is_valid, reason, error_code = self._is_approval_valid(proposal_id, proposal_hash, approval.approver_id, approval_token)
         if not is_valid:
             self._log_execution_pressure_signal(proposal_id, proposal_hash, approval, reason, error_code)
-            return {"status": "DENY", "error": reason, "error_code": error_code, "rule_id": error_code}
+            return refuse("DENY", reason, error_code)
 
         consumed, consume_reason, consume_code = self._consume_approval_before_execute(proposal_id, approval)
         if not consumed:
             self._log_execution_pressure_signal(proposal_id, proposal_hash, approval, consume_reason, consume_code)
-            return {"status": "DENY", "error": consume_reason, "error_code": consume_code, "rule_id": consume_code}
+            return refuse("DENY", consume_reason, consume_code)
         approval = self.approvals[proposal_id]
+
+        # Record the execution before it happens. If it cannot be recorded, it
+        # must not happen: the approval stays consumed and nothing is sent.
+        recorded = self._log_state_saved(approval.to_proposal(), "approval_consumed")
+        if self.ledger_required_for_kinetic and not recorded:
+            self._enter_lockdown()
+            return refuse("LOCKDOWN", "Ledger failure triggered lockdown", "vmga_ledger_failure_lockdown")
+
         try:
             self.state_store.save_rate_limit_state(self._failed_token_attempts)
         except Exception:
@@ -1666,8 +1928,12 @@ class VMGAGmailAdapter:
             error_info = str(e)
             execution_result = {"status": "ERROR", "error": error_info, "error_code": "vmga_execution_failed"}
 
-        # Log execution
-        self._log_action_executed(proposal_id, proposal_hash, approval.approver_id, execution_result, error_info)
+        # The side effect may already be real, so report it truthfully and stop
+        # further work instead of returning a failure that invites a retry.
+        if not self._log_action_executed(proposal_id, proposal_hash, approval.approver_id, execution_result, error_info):
+            execution_result["evidence_error"] = "vmga_ledger_write_failed"
+            if self.ledger_required_for_kinetic:
+                self._enter_lockdown()
 
         return execution_result
 
@@ -1677,8 +1943,13 @@ class VMGAGmailAdapter:
 
     def _reset_lockdown_locked(self, admin_id: str) -> Dict[str, Any]:
         """Reset lockdown while holding the adapter state lock."""
-        was_locked = self.lockdown_active
-        self.lockdown_active = False
+        was_locked = self.is_locked_down()
+        clear_lockdown = getattr(self.state_store, "clear_lockdown_state", None)
+        if clear_lockdown is not None:
+            clear_lockdown()
+        else:
+            self.state_store.save_lockdown_state(False, {})
+        self._unsaved_lockdown = False
         self.denial_counts.clear()
         self._save_state()
         self._log_lockdown_reset(admin_id, was_locked)
@@ -1755,7 +2026,7 @@ class VMGAGmailAdapter:
             "risk_score": content_risk.score,
             "risk_flags": content_risk.to_dict(),
             "thread_id": proposal.thread_id if proposal else None,
-            "recipient_count": len(proposal.recipients) if proposal else 0,
+            "recipient_count": len(delivery_addresses(proposal.recipients, proposal.parameters)) if proposal else 0,
             "attachment_count": len(proposal.attachment_ids) if proposal else 0,
             "justification": self._redact_evidence_text(proposal.justification) if proposal else None,
             "correlation_id": self._proposal_correlation_id(proposal),
@@ -1852,6 +2123,21 @@ class VMGAGmailAdapter:
         }
         self._write_to_ledger(event)
 
+    def _log_authorization_denied(
+        self, stage: str, proposal_id: str, error_code: str, approver_id: Optional[str] = None,
+    ) -> bool:
+        """Record a refused approval or execution. IDs come from the caller, so bound them."""
+        return self._write_to_ledger({
+            "event_type": "vmga_authorization_denied",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "stage": stage,
+            "proposal_id": self._redact_evidence_text(proposal_id, limit=256),
+            "approver_id": self._redact_evidence_text(approver_id, limit=256),
+            "policy_state": "DENY",
+            "error_code": error_code,
+            "vmga_profile": self.profile,
+        })
+
     def _log_proposal_approved(
         self,
         proposal: VMGAProposal,
@@ -1935,7 +2221,7 @@ class VMGAGmailAdapter:
                     if self.evidence_hmac is None:
                         self.vesta.audit_ledger.append(event)
                     else:
-                        checkpoint = self._load_evidence_head()
+                        checkpoint = self._unsaved_evidence_head or self._load_evidence_head()
                         prev_mac = checkpoint.last_mac if checkpoint else None
                         sequence = checkpoint.last_sequence + 1 if checkpoint else 1
                         signed = add_integrity_metadata(
@@ -1951,14 +2237,16 @@ class VMGAGmailAdapter:
                         else:
                             self.vesta.audit_ledger.append(signed)
                         mac = signed["integrity"]["mac"]
-                        self._save_evidence_head(EvidenceCheckpoint(
+                        self._unsaved_evidence_head = EvidenceCheckpoint(
                             ledger_path=str(getattr(self.vesta.audit_ledger, "path", "")),
                             genesis_sequence=checkpoint.genesis_sequence if checkpoint else sequence,
                             genesis_mac=checkpoint.genesis_mac if checkpoint else mac,
                             last_sequence=sequence,
                             last_mac=mac,
                             key_id=self.evidence_hmac.key_id,
-                        ))
+                        )
+                        self._save_evidence_head(self._unsaved_evidence_head)
+                        self._unsaved_evidence_head = None
                     return True
             else:
                 import sys
@@ -1973,6 +2261,9 @@ class VMGAGmailAdapter:
 def load_vmga_policy(path: str) -> Dict[str, Any]:
     import yaml
     with open(path) as f:
-        rules = yaml.safe_load(f) or {}
+        try:
+            rules = yaml.safe_load(f)
+        except yaml.YAMLError as exc:
+            raise ValueError(f"VMGA policy is not valid YAML: {exc}") from exc
     VMGAPolicy.validate_rules(rules)
     return rules
