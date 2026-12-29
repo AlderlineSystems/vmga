@@ -21,7 +21,7 @@
     "typebox": "^1.4.12"
   },
   "devDependencies": {
-    "openclaw": "2026.12.16",
+    "openclaw": "2026.12.21",
     "typescript": "^7.1.2",
     "vitest": "^5.1.2"
   },
